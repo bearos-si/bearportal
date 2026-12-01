@@ -10,6 +10,38 @@ Source code is authoritative when older runbooks describe a different behavior.
 Never commit filled environment files, passwords, provider keys, MFA recovery
 codes, database dumps or migration archives.
 
+### How to ask users for credentials
+
+When credentials are missing or need rotation, give the user the exact private
+destination and variable names. Ask them to edit the file directly on the
+deployment host through an authorized SSH session, or to grant scoped read
+access to the specific entries in their approved secret manager. Ask them to
+confirm when the values are in place or share the secret references only. Never
+ask them to paste values into agent chat, tickets, PRs, or shared documents.
+
+For the public test service, tell the user to run
+`sudoedit /etc/bearportal-test/api.env` on the deployment host. Use the active
+systemd unit's `EnvironmentFile` path for other deployments. Keep the file owned
+by root with mode `0600`. Add or replace entries as plain `NAME=value` lines
+while preserving the existing database credentials and encryption key.
+
+- For Google Identity Platform, request `BEARPORTAL_IDENTITY_API_KEY` and
+  `BEARPORTAL_GOOGLE_CLIENT_ID` for the intended project. The user enters the
+  OAuth client secret directly in Google's Identity Platform provider settings.
+  See [Configure Google identity](#33-configure-google-identity) for the project,
+  issuer, audience, and origin settings.
+- For Stripe test mode, request `STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`,
+  `STRIPE_PRICE_ID`, `STRIPE_PORTAL_CONFIGURATION_ID`, and
+  `STRIPE_WEBHOOK_SECRET` from the same test account. The signing secret must
+  come from the registered endpoint at
+  `https://testapp.bearos.si/webhooks/stripe` for the public test deployment.
+  See [Configure Stripe](#34-configure-stripe-in-the-selected-mode).
+
+If a secret was shared in chat, ask the user to rotate it with its provider and
+put the replacement in the private destination. Keep credential values out of
+tool output and status reports. After the update, restart only the intended
+service and report which health, sign-in, and webhook checks passed.
+
 ## 1. Choose the deployment before running commands
 
 | Purpose | Runtime setting | Google identity | Stripe | Data/resources |
