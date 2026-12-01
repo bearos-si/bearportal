@@ -15,10 +15,10 @@ const SCRIPT = "#!/usr/bin/env python3\n# bearmail-install fixture\n";
 
 function transport(status = 200, script = SCRIPT, sha: unknown = COMMIT): BearmailSourceTransport {
   return async (url) => {
-    if (url === "https://api.github.com/repos/luoxiprovo/bearmail/commits/main") {
+    if (url === "https://api.github.com/repos/bearos-si/bearmail/commits/main") {
       return { status, body: JSON.stringify({ sha }) };
     }
-    assert.equal(url, `https://raw.githubusercontent.com/luoxiprovo/bearmail/${COMMIT}/bearmail-install`);
+    assert.equal(url, `https://raw.githubusercontent.com/bearos-si/bearmail/${COMMIT}/bearmail-install`);
     return { status, body: script };
   };
 }
@@ -26,7 +26,7 @@ function transport(status = 200, script = SCRIPT, sha: unknown = COMMIT): Bearma
 describe("latest bearmail-install", () => {
   it("reads the installer from the current GitHub main commit and does not execute it", async () => {
     const resolved = await resolveLatestBearmailInstall(transport());
-    assert.equal(resolved.repository, "luoxiprovo/bearmail");
+    assert.equal(resolved.repository, "bearos-si/bearmail");
     assert.equal(resolved.ref, "refs/heads/main");
     assert.equal(resolved.commit, COMMIT);
     assert.equal(resolved.script, SCRIPT);

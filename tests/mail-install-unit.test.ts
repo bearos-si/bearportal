@@ -52,7 +52,7 @@ function transportFor(files: Map<string, Buffer>) {
       urls.push(url);
       const name = url.slice(url.lastIndexOf("/") + 1);
       const body = files.get(name);
-      if (!url.startsWith(`https://raw.githubusercontent.com/luoxiprovo/bearmail/${COMMIT}/`) || !body) {
+      if (!url.startsWith(`https://raw.githubusercontent.com/bearos-si/bearmail/${COMMIT}/`) || !body) {
         throw new Error("unexpected url");
       }
       return { status: 200, body };

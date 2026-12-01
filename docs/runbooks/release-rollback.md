@@ -1,6 +1,6 @@
 # Artifact versions and rollback plans
 
-The normal installer path resolves the current `luoxiprovo/bearmail` main SHA for a preparation and downloads the installer and four release artifacts at that SHA. It calculates `SHA256SUMS` for the artifacts. There is no fixed production release directory that startup waits for, and generated download checksums are not release signatures.
+The normal installer path resolves the current `bearos-si/bearmail` main SHA for a preparation and downloads the installer and four release artifacts at that SHA. It calculates `SHA256SUMS` for the artifacts. There is no fixed production release directory that startup waits for, and generated download checksums are not release signatures.
 
 A retry/preparation may resolve a newer SHA; an operation's input/fingerprint does not constitute a permanent artifact lock. Record the resolved commit and any local overrides in evidence. The controlled development run required local script overrides, described in [../release-evidence/2026-11-05-ssh-install.md](../release-evidence/2026-11-05-ssh-install.md). The fixes were subsequently published as Bearmail commit `c380d1a9d50a4b6aca0c7de948d5fdeef1fba521`. Fresh startup resolves published main.
 

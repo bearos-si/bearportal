@@ -32,7 +32,7 @@ Verify the old server's SSH fingerprint through your provider console when first
 Clone the BearPortal repository on the new server into your home directory, then enter it:
 
 ```bash
-git clone https://github.com/luoxiprovo/bearportal.git ~/bearportal-migration
+git clone https://github.com/bearos-si/bearportal.git ~/bearportal-migration
 cd ~/bearportal-migration
 ```
  Use a release that contains these scripts. This checkout supplies the migration tools; the restored production application will be installed separately at `/opt/bearportal`.

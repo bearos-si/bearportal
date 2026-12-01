@@ -125,7 +125,7 @@ The normal check interval is 30 seconds. `POST /internal/onboarding/run` permits
 
 `POST /v1/deployments` creates draft records and mailbox requests. `POST /v1/deployments/:id/provision` checks organization, version, domain credentials, assigned server and plan, then records MX authorization. That request is the installation decision; no second MX approval is required.
 
-The source path resolves the current `luoxiprovo/bearmail` `main` SHA and uses that SHA for one preparation's files. It downloads `bearmail-install`, `install.sh`, `stalwart`, `bearmail-webui.tar.gz` and `mcp_install.sh`, validates basic artifact structure, and writes checksums. This is not a fixed production release pin or a signed-release verification system. A later preparation/retry can resolve a newer main SHA.
+The source path resolves the current `bearos-si/bearmail` `main` SHA and uses that SHA for one preparation's files. It downloads `bearmail-install`, `install.sh`, `stalwart`, `bearmail-webui.tar.gz` and `mcp_install.sh`, validates basic artifact structure, and writes checksums. This is not a fixed production release pin or a signed-release verification system. A later preparation/retry can resolve a newer main SHA.
 
 The local runner stages under `/var/lib/bearportal/work/<operationId>` by default. The remote directory is `/var/lib/bearportal/install/<operationId>` with a commit-named artifact directory. Executable artifacts need an executable filesystem: `/run` is intentionally not used.
 

@@ -7,7 +7,7 @@ import { z } from "zod";
  * same commit and writes SHA256SUMS. It does not wait for /var/lib/bearportal/releases.
  */
 export const BEARMAIL_PIN = {
-  repository: "luoxiprovo/bearmail",
+  repository: "bearos-si/bearmail",
   ref: "refs/heads/main",
   installerPath: "bearmail-install",
   installerDoc: "docs/BEARPORTAL_INSTALL.md",

@@ -80,7 +80,7 @@ and a dedicated host. Do not apply them over either existing deployment.
 One Node.js process serves pages/APIs and retries saved onboarding work, normally
 every 30 seconds. No separate frontend build, Redis queue or resident general
 worker is required. The normal installer downloads a resolved commit and release
-artifacts from `luoxiprovo/bearmail`; a sibling Bearmail checkout is not required
+artifacts from `bearos-si/bearmail`; a sibling Bearmail checkout is not required
 for normal deployment and local edits there do not change downloaded artifacts.
 
 Customer flow: managed verified sign-in → Stripe subscription → domain and DNS
@@ -153,7 +153,7 @@ JavaScript package tree inaccessible to the service account.
 ```bash
 sudo useradd --system --user-group --home-dir /var/lib/bearportal \
   --create-home --shell /usr/sbin/nologin bearportal
-sudo git clone https://github.com/luoxiprovo/bearportal.git /opt/bearportal
+sudo git clone https://github.com/bearos-si/bearportal.git /opt/bearportal
 sudo chown -R bearportal:bearportal /opt/bearportal
 sudo -u bearportal env HOME=/var/lib/bearportal \
   PATH=/opt/bearportal-runtime/bin:/usr/bin:/bin \
@@ -566,7 +566,7 @@ and passwordless sudo; it does not grant them. The migration-tools checkout can
 have any directory name and is separate from the `/opt/bearportal` destination.
 
 ```bash
-git clone https://github.com/luoxiprovo/bearportal.git ~/bearportal-migration
+git clone https://github.com/bearos-si/bearportal.git ~/bearportal-migration
 cd ~/bearportal-migration
 sudo python3 scripts/migrate-import.py \
   --from ADMIN@OLD_SERVER_IP --public-ip NEW_SERVER_IP --check

@@ -34,7 +34,7 @@ The guided worker creates/provisions the deployment using the authorization alre
 6. If the dry-run is valid, prepare/upload for apply, run the same program without `--dry-run`, fetch the result and attempt cleanup again.
 7. Persist normalized installer status, previous MX and published records. The route also records a job and compatibility host command; the SSH execution already took place synchronously.
 
-Both invocations run with stdin closed. Each preparation can download again; retries are not a fixed production artifact pin. The script name and files come from `luoxiprovo/bearmail`, not from a copied Bearmail checkout by default.
+Both invocations run with stdin closed. Each preparation can download again; retries are not a fixed production artifact pin. The script name and files come from `bearos-si/bearmail`, not from a copied Bearmail checkout by default.
 
 ## Diagnose failures
 

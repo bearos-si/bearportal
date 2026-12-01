@@ -49,7 +49,7 @@ const installer = {
 
 describe("M1 contracts", () => {
   it("records the BearMail pin and the capabilities that are still unverified", () => {
-    assert.equal(BEARMAIL_PIN.repository, "luoxiprovo/bearmail");
+    assert.equal(BEARMAIL_PIN.repository, "bearos-si/bearmail");
     assert.equal(BEARMAIL_PIN.ref, "refs/heads/main");
     assert.equal(BEARMAIL_PIN.installerPath, "bearmail-install");
     assert.equal(BEARMAIL_PIN.dataPath, "/var/lib/stalwart");
