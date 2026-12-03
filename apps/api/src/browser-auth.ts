@@ -139,6 +139,7 @@ export function registerBrowserAuth(
       claims,
       request,
       claims.firebase.sign_in_provider === "password" || authoritativeGoogle,
+      client.confirmAccount && (() => client.confirmAccount!(tokens.idToken, claims.sub)),
     );
     await revokeOperatorSession(request);
     cookies.push(cookie("bp_session", tokens.idToken, origin),cookie("bp_operator_mfa","",origin,"/",0),cookie("bp_operator_enroll","",origin,"/auth",0));

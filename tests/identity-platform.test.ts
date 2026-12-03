@@ -17,6 +17,7 @@ import {
   IdentityPlatformError,
 } from "../apps/api/src/identity-platform-client.ts";
 import { readIdentityPlatformConfig } from "../apps/api/src/identity-platform-config.ts";
+import { createManagedIdentityRemover } from "../apps/api/src/identity-platform-admin.ts";
 import {
   writeIdentitySettings,
   identityEnvironment,
@@ -125,6 +126,29 @@ test("managed tokens require the configured project, signature, supported provid
       verify(token),
       (error) => error instanceof HttpError && error.status === 401,
     );
+});
+
+test("operator identity deletion uses the configured project and handles an already deleted UID", async () => {
+  let calls = 0;
+  let response = new Response("{}", { status: 200 });
+  const remove = createManagedIdentityRemover(config.projectId, async (url, init) => {
+    calls++;
+    assert.equal(String(url), `https://identitytoolkit.googleapis.com/v1/projects/${config.projectId}/accounts:delete`);
+    assert.equal(init?.method, "POST");
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer test-admin-token");
+    assert.deepEqual(JSON.parse(String(init?.body)), { localId: "customer-uid" });
+    return response;
+  }, { getAccessToken: async () => "test-admin-token" });
+  const issuer = `https://securetoken.google.com/${config.projectId}`;
+  await assert.rejects(remove("https://securetoken.google.com/another-project", "customer-uid"), { code: "IDENTITY_PROJECT_MISMATCH" });
+  assert.equal(calls, 0);
+  await remove(issuer, "customer-uid");
+  response = new Response(JSON.stringify({ error: { message: "USER_NOT_FOUND" } }), { status: 400 });
+  await remove(issuer, "customer-uid");
+  response = new Response("private-provider-error", { status: 403 });
+  await assert.rejects(remove(issuer, "customer-uid"), (error: unknown) =>
+    error instanceof HttpError && error.code === "IDENTITY_ADMIN_FORBIDDEN" && !error.message.includes("private-provider-error"),
+  );
 });
 
 test("Identity Platform REST client validates Google nonce/audience, brokers password and refresh, and redacts provider failures", async () => {

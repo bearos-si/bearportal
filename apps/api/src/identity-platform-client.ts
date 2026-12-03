@@ -70,6 +70,7 @@ export type IdentityPlatformClient = {
   ) => Promise<IdentityTokens & { authoritativeEmail: boolean }>;
   refresh: (token: string) => Promise<IdentityTokens>;
   verify: (token: string) => Promise<PlatformClaims>;
+  confirmAccount?: (token: string, subject: string) => Promise<void>;
   sendVerification: (token: string, origin: string) => Promise<void>;
   resetPassword: (email: string, origin: string) => Promise<void>;
 };
@@ -304,6 +305,12 @@ export function createIdentityPlatformClient(
     return { idToken: value.idToken, refreshToken: value.refreshToken };
   }
   return {
+    async confirmAccount(token, subject) {
+      const { users } = await call("lookup", { idToken: token });
+      if (!Array.isArray(users) || users.length !== 1 || users[0]?.localId !== subject || users[0]?.disabled === true) {
+        throw new HttpError(401, "SIGN_IN_REQUIRED", "Sign in to BearPortal to continue.");
+      }
+    },
     verify,
     password: async (email, password, signup) =>
       tokens(

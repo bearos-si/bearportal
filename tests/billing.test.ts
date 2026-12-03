@@ -733,6 +733,36 @@ test("subscription gates installation, checkout is deduplicated, signed webhooks
       ).statusCode,
       404,
     );
+
+    sub = { ...sub, id: "sub_undeployed", customer: "cus_undeployed", metadata: { organizationId: otherOrg }, status: "active" };
+    await query(`INSERT INTO billing_subscriptions(organization_id,customer_id,subscription_id,status)
+      VALUES(${q(otherOrg)},'cus_undeployed','sub_undeployed','active')`);
+    const deletionUrl = `/operator/inventory/users/${other}/delete`;
+    const undeployed = await request("GET", "/operator?tab=users", undefined, adminToken);
+    assert.ok(undeployed.body.includes(deletionUrl));
+    const previousCancels = cancels;
+    const deleted = await request("POST", deletionUrl,
+      { expectedVersion: "1", confirm: "1", csrf: "1", idempotencyKey: randomUUID() }, adminToken);
+    assert.equal(deleted.statusCode, 303, deleted.body);
+    assert.equal(cancels, previousCancels + 1);
+    assert.deepEqual(await query(`SELECT status FROM billing_subscriptions WHERE organization_id=${q(otherOrg)};
+      SELECT count(*) FROM users WHERE id=${q(other)}`), [["canceled"], ["0"]]);
+
+    const checkoutUser = randomUUID(), checkoutOrg = randomUUID();
+    await query(`INSERT INTO users(id,identity_subject,verified_email,email_verified,status)
+      VALUES(${q(checkoutUser)},'open-checkout-user','open-checkout@example.org',true,'active');
+      INSERT INTO organizations(id,owner_user_id,name,status,billing_required)
+      VALUES(${q(checkoutOrg)},${q(checkoutUser)},'Open checkout','active',true);
+      INSERT INTO billing_subscriptions(organization_id,customer_id,checkout_id)
+      VALUES(${q(checkoutOrg)},'cus_open_checkout','cs_test_open_checkout')`);
+    stripe.checkout.sessions.retrieve = (async () => ({
+      id: "cs_test_open_checkout", client_reference_id: checkoutOrg, status: "open",
+    })) as any;
+    const previousExpirations = expiredSessions;
+    const checkoutDeletion = await request("POST", `/operator/inventory/users/${checkoutUser}/delete`,
+      { expectedVersion: "1", confirm: "1", csrf: "1", idempotencyKey: randomUUID() }, adminToken);
+    assert.equal(checkoutDeletion.statusCode, 303, checkoutDeletion.body);
+    assert.equal(expiredSessions, previousExpirations + 1);
   } finally {
     await app.close();
   }

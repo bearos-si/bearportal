@@ -89,6 +89,10 @@ export type BillingView = {
   cancellationScheduled?: boolean;
   invoiceIssue?: string | null;
 };
+
+export async function lockBillingCheckout(db: Queryable, organizationId: string): Promise<void> {
+  await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", ["billing." + organizationId]);
+}
 export async function billingView(
   db: Queryable,
   organizationId: string,
@@ -205,6 +209,13 @@ export function registerBilling(
     requireStripe().stripe.subscriptions.retrieve(id, {
       expand: ["latest_invoice"],
     });
+  function assertSubscriptionMatches(row: BillingRow | undefined, organizationId: string, sub: Stripe.Subscription): asserts row is BillingRow {
+    const customer = typeof sub.customer === "string" ? sub.customer : sub.customer.id;
+    if (!row || row.customer_id !== customer || sub.metadata.organizationId !== organizationId ||
+        (row.subscription_id && row.subscription_id !== sub.id)) {
+      throw new HttpError(409, "BILLING_MISMATCH", "The subscription does not match this account.");
+    }
+  }
   async function sync(
     db: Queryable,
     organizationId: string,
@@ -217,19 +228,7 @@ export function registerBilling(
         [organizationId],
       )
     ).rows[0];
-    const customer =
-      typeof sub.customer === "string" ? sub.customer : sub.customer.id;
-    if (
-      !row ||
-      row.customer_id !== customer ||
-      sub.metadata.organizationId !== organizationId ||
-      (row.subscription_id && row.subscription_id !== sub.id)
-    )
-      throw new HttpError(
-        409,
-        "BILLING_MISMATCH",
-        "The subscription does not match this account.",
-      );
+    assertSubscriptionMatches(row, organizationId, sub);
     const access = subscriptionAccess(sub, config!.priceId);
     const status = sub.status === "canceled" ? "canceled" : access.status;
     const invoice =
@@ -355,6 +354,44 @@ export function registerBilling(
       return work(db);
     });
   }
+  async function lockActiveCheckout(db: Queryable, organizationId: string) {
+    await lockBillingCheckout(db, organizationId);
+    const active = await db.query("SELECT 1 FROM organizations WHERE id=$1 AND status='active'", [organizationId]);
+    if (!active.rows.length) throw new HttpError(403, "ACCOUNT_DISABLED", "This account is disabled.");
+  }
+  async function cancelSubscription(db: Queryable, row: BillingRow, subscriptionId: string) {
+    const { stripe } = requireStripe();
+    const latest = await retrieveSubscription(subscriptionId);
+    assertSubscriptionMatches(row, row.organization_id, latest);
+    const terminal = latest.status === "canceled" || latest.status === "incomplete_expired";
+    const canceled = terminal ? latest : await stripe.subscriptions.cancel(latest.id, {
+      invoice_now: false,
+      prorate: false,
+    });
+    await sync(db, row.organization_id, canceled);
+  }
+  async function closeAccountBilling(db: Queryable, organizationId: string) {
+    const row = (await db.query<BillingRow>(
+      "SELECT * FROM billing_subscriptions WHERE organization_id=$1 FOR UPDATE", [organizationId],
+    )).rows[0];
+    if (!row || row.status === "canceled") return;
+    if (row.subscription_id) {
+      await cancelSubscription(db, row, row.subscription_id);
+    } else if (row.checkout_id) {
+      const { stripe } = requireStripe();
+      const session = await stripe.checkout.sessions.retrieve(row.checkout_id);
+      if (session.client_reference_id !== organizationId) {
+        throw new HttpError(409, "BILLING_MISMATCH", "The checkout session does not match this account.");
+      }
+      if (session.status === "open") {
+        await stripe.checkout.sessions.expire(session.id);
+      } else if (session.status === "complete" && typeof session.subscription === "string") {
+        await cancelSubscription(db, row, session.subscription);
+      } else if (session.status !== "expired") {
+        throw new HttpError(409, "BILLING_PROCESSING", "Wait for checkout to finish processing before deleting this account.");
+      }
+    }
+  }
   app.post("/portal/billing/checkout", async (request, reply) => {
     const { stripe, config } = requireStripe();
     reply.header("cache-control", "no-store");
@@ -376,9 +413,7 @@ export function registerBilling(
     // Persist the checkout intent before contacting Stripe. Retries reuse identical request
     // parameters even if Stripe succeeded but the following database transaction failed.
     const existingSecret = await system(async (db) => {
-      await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
-        "billing." + owner.id,
-      ]);
+      await lockActiveCheckout(db, owner.id);
       await db.query(
         "INSERT INTO billing_subscriptions(organization_id,trial_ends_at,trial_used_at) SELECT o.id,to_timestamp($2),u.billing_trial_used_at FROM organizations o JOIN users u ON u.id=o.owner_user_id WHERE o.id=$1 ON CONFLICT DO NOTHING",
         [owner.id, trialEnd()],
@@ -462,6 +497,7 @@ export function registerBilling(
     });
     if (existingSecret) return reply.send({ client_secret: existingSecret });
     const clientSecret = await system(async (db) => {
+      await lockActiveCheckout(db, owner.id);
       const row = (
         await db.query<BillingRow>(
           "SELECT * FROM billing_subscriptions WHERE organization_id=$1 FOR UPDATE",
@@ -600,7 +636,7 @@ export function registerBilling(
       .send("");
   });
   app.post("/portal/billing/cancel", async (request, reply) => {
-    const { stripe } = requireStripe();
+    requireStripe();
     if ((request.body as Record<string, string>)?.confirm !== "1")
       throw new HttpError(
         400,
@@ -630,15 +666,7 @@ export function registerBilling(
       ).rows[0];
       if (!row?.subscription_id)
         throw new HttpError(404, "NOT_FOUND", "No subscription was found.");
-      const latest = await retrieveSubscription(row.subscription_id);
-      const sub =
-        latest.status === "canceled"
-          ? latest
-          : await stripe.subscriptions.cancel(row.subscription_id, {
-              invoice_now: false,
-              prorate: false,
-            });
-      await sync(db, owner, sub);
+      await cancelSubscription(db, row, row.subscription_id);
       await db.query(
         `INSERT INTO audit_events(id,actor_type,organization_id,action,target,request_id,redacted_diff) VALUES($1,'system',$2,'billing.cancel',$3,$4,'{"manualReleaseRequired":true}'::jsonb)`,
         [randomUUID(), owner, row.subscription_id, request.id],
@@ -844,7 +872,7 @@ export function registerBilling(
   });
   // Recover a previously rejected plan after its configuration is corrected. Access
   // still comes only from Stripe's current subscription, customer and price checks.
-  return async (organizationId: string) => {
+  async function refreshBilling(organizationId: string) {
     if (!stripe || !config) return;
     await system(async (db) => {
       const row = (
@@ -860,5 +888,6 @@ export function registerBilling(
         await retrieveSubscription(row.subscription_id),
       );
     });
-  };
+  }
+  return { closeAccountBilling, refreshBilling };
 }

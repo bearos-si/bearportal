@@ -1,11 +1,23 @@
 import {consumeOperatorAuthorization,grantPendingOperatorRole} from "./operator-authorization.ts";
 import { randomUUID } from "node:crypto";
-import { allocateProfile } from "../../../packages/servers/src/allocate.ts";
+import { allocateProfile, type Queryable } from "../../../packages/servers/src/allocate.ts";
 import { mutationsPaused } from "./oversight.ts";
 import type { InventoryContext } from "./inventory.ts";
 import type { PlatformClaims } from "./identity-platform-client.ts";
 import type { FastifyRequest } from "fastify";
 import { HttpError } from "./errors.ts";
+
+export async function lockCustomerAccount(db: Queryable, subject: string): Promise<void> {
+  await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", ["bearportal.account." + subject]);
+}
+
+export async function lockManagedIdentity(db: Queryable, issuer: string, subject: string): Promise<void> {
+  await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", ["bearportal.identity." + issuer + "." + subject]);
+}
+
+export async function lockAccountEmail(db: Queryable, email: string): Promise<void> {
+  await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", ["bearportal.email." + email.toLowerCase()]);
+}
 
 export async function resolveIdentitySubject(
   ctx: InventoryContext,
@@ -38,6 +50,7 @@ export async function completeIdentityAccount(
   claims: PlatformClaims,
   request: FastifyRequest,
   allowLegacyLink: boolean,
+  confirmIdentity?: () => Promise<void>,
 ) {
   if (claims.email_verified !== true)
     throw new HttpError(
@@ -48,10 +61,13 @@ export async function completeIdentityAccount(
   const email = claims.email.trim().toLowerCase();
   return ctx.withSystem("inventory_worker", async (db) => {
     await ctx.setActor(db, "platform_administrator");
-    await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
-      "bearportal.identity." + claims.iss + "." + claims.sub,
-    ]);
-    await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", ["bearportal.email." + email]);
+    await lockManagedIdentity(db, claims.iss!, claims.sub);
+    await lockAccountEmail(db, email);
+    const bound = (await db.query<{ identity_subject: string }>(
+      `SELECT u.identity_subject FROM identity_accounts a JOIN users u ON u.id=a.user_id WHERE a.issuer=$1 AND a.subject=$2`,
+      [claims.iss, claims.sub],
+    )).rows[0];
+    await lockCustomerAccount(db, bound?.identity_subject ?? "local:" + email);
     const approved = await consumeOperatorAuthorization(db,ctx,claims,request,allowLegacyLink);
     let user = approved ?? (
       await db.query<{ id: string; status: string }>(
@@ -102,6 +118,8 @@ export async function completeIdentityAccount(
     }
     const binding=(await db.query("SELECT user_id FROM identity_accounts WHERE issuer=$1 AND subject=$2",[claims.iss,claims.sub])).rows[0];
     if(!binding){
+      // A sign-in that raced deletion can still carry a signed token for the old UID.
+      await confirmIdentity?.();
       await db.query("INSERT INTO identity_accounts(issuer,subject,user_id,provider) VALUES($1,$2,$3,$4)",[claims.iss,claims.sub,user.id,claims.firebase.sign_in_provider]);
       await ctx.audit(db,request,user.id,null,"identity.connect",user.id,{provider:claims.firebase.sign_in_provider,operatorAuthorization:Boolean(approved)});
     }

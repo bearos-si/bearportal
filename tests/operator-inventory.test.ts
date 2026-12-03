@@ -833,6 +833,86 @@ test("operator inventory supports versioned browser CRUD, write-only credentials
     assert.match(failedPage.body,/server.host_key_mismatch/);
     assert.deepEqual(await query("SELECT state FROM servers WHERE provider_reference='failed-ssh-test'"),[["pending_validation"]]);
 
+    const unused = registered.find((user) => user.email === "customer@recovery.example.org")!;
+    const cancelUser = randomUUID(), cancelOrg = randomUUID(), cancelDeployment = randomUUID();
+    const deployedUser = randomUUID(), deployedOrg = randomUUID(), deployedDeployment = randomUUID();
+    const unusedOrg = randomUUID(), waiting = randomUUID();
+    await query(`INSERT INTO users(id,identity_subject,verified_email,email_verified,status) VALUES
+      (${q(cancelUser)},'inventory-canceled','canceled@example.org',true,'active'),
+      (${q(deployedUser)},'inventory-deployed','deployed@example.org',true,'active');
+      INSERT INTO organizations(id,owner_user_id,name,status) VALUES
+      (${q(cancelOrg)},${q(cancelUser)},'Canceled customer','active'),
+      (${q(deployedOrg)},${q(deployedUser)},'Deployed customer','active'),
+      (${q(unusedOrg)},${q(String(unused.id))},'Waiting customer','active');
+      INSERT INTO allocation_requests(id,organization_id,profile_code,verified_registered_at,state,install_requested_at)
+      VALUES(${q(waiting)},${q(unusedOrg)},'e2-micro',now(),'waiting_for_server',now());
+      INSERT INTO deployments(id,organization_id,lifecycle_state,installer_status) VALUES
+      (${q(cancelDeployment)},${q(cancelOrg)},'onboarding','succeeded'),
+      (${q(deployedDeployment)},${q(deployedOrg)},'onboarding','tls_pending');
+      INSERT INTO billing_subscriptions(organization_id,status,cancel_requested_at) VALUES(${q(cancelOrg)},'canceled',now())`);
+    const deleteUrl = (id: unknown) => `/operator/inventory/users/${id}/delete`;
+    const disableUrl = (id: unknown) => `/operator/inventory/users/${id}/disable`;
+    const usersFor = (role: string) => app.inject({
+      url: "/operator?tab=users",
+      headers: { authorization: "Bearer " + tokens[role] },
+    });
+    const infraUsers = await usersFor("infrastructure_operator");
+    assert.ok(infraUsers.body.includes(deleteUrl(unused.id)));
+    assert.ok(infraUsers.body.includes(disableUrl(unused.id)));
+    assert.ok(infraUsers.body.includes(deleteUrl(cancelUser)));
+    assert.ok(!infraUsers.body.includes(deleteUrl(deployedUser)));
+    assert.ok(!infraUsers.body.includes(disableUrl(deployedUser)));
+    assert.ok(!infraUsers.body.includes(deleteUrl(admin.userId)));
+    assert.ok(!(await usersFor("support")).body.includes("Delete user</summary>"));
+
+    const confirm = { expectedVersion: "1", confirm: "1" };
+    assert.equal((await form(deleteUrl(cancelUser), confirm, "support")).statusCode, 403);
+    assert.equal((await form(disableUrl(cancelUser), confirm, "support")).statusCode, 403);
+    assert.equal((await form(deleteUrl(cancelUser), confirm, "customer")).statusCode, 403);
+    assert.equal((await form(deleteUrl(cancelUser), { ...confirm, confirm: "0" })).statusCode, 400);
+    assert.equal((await form(deleteUrl(deployedUser), confirm)).json().error.code, "USER_NOT_DELETABLE");
+    assert.equal((await form(deleteUrl(admin.userId), confirm, "infrastructure_operator")).json().error.code, "USER_NOT_DELETABLE");
+
+    const disableKey = randomUUID();
+    const disabledDestination = "/operator?tab=users&notice=user-blacklisted#resources";
+    const disabled = await Promise.all([
+      form(disableUrl(unused.id), confirm, "infrastructure_operator", disableKey),
+      form(disableUrl(unused.id), confirm, "infrastructure_operator", disableKey),
+    ]);
+    for (const response of disabled) {
+      assert.equal(response.statusCode, 200, response.body);
+      assert.equal(response.json().redirect, disabledDestination);
+    }
+    const deleteWithCookie = (csrf: string) => app.inject({
+      method: "POST",
+      url: deleteUrl(cancelUser),
+      headers: {
+        cookie: `bp_session=${tokens.admin}`,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      payload: new URLSearchParams({ ...confirm, idempotencyKey: randomUUID(), csrf }).toString(),
+    });
+    assert.equal((await deleteWithCookie("0")).statusCode, 403);
+    const canceledDeletion = await deleteWithCookie("1");
+    assert.equal(canceledDeletion.statusCode, 303, canceledDeletion.body);
+    const destination = "/operator?tab=users&notice=user-deleted#resources";
+    assert.equal(canceledDeletion.headers.location, destination);
+    const updatedUsers = await app.inject({ url: destination, headers: { authorization: "Bearer " + tokens.admin } });
+    assert.match(updatedUsers.body, /role="status">User deleted\./);
+    assert.doesNotMatch(updatedUsers.body, /canceled@example\.org/);
+    assert.match(updatedUsers.body, /customer@recovery\.example\.org/);
+    assert.match(updatedUsers.body, /Blacklisted/);
+    assert.ok(updatedUsers.body.includes(deleteUrl(unused.id)));
+    assert.ok(!updatedUsers.body.includes(disableUrl(unused.id)));
+    const revoked = await app.inject({ url: "/v1/me", headers: { authorization: "Bearer " + tokens.customer } });
+    assert.equal(revoked.json().error.code, "ACCOUNT_DISABLED");
+    assert.deepEqual(await query(`SELECT status,blacklisted_at IS NOT NULL FROM users WHERE id=${q(String(unused.id))};
+      SELECT state FROM allocation_requests WHERE id=${q(waiting)};
+      SELECT installer_status FROM deployments WHERE id=${q(cancelDeployment)};
+      SELECT count(*) FROM users WHERE id=${q(cancelUser)};
+      SELECT owner_user_id IS NULL FROM organizations WHERE id=${q(cancelOrg)};
+      SELECT count(*) FROM audit_events WHERE action='user.disable' AND target=${q(String(unused.id))}`),
+    [["disabled", "t"], ["cancelled"], ["succeeded"], ["0"], ["t"], ["1"]]);
   } finally {
     await app.close();
   }

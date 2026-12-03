@@ -8,15 +8,20 @@ import {
 import { assertPublicUnicastIpv4 } from "../../../packages/servers/src/address.ts";
 import type { InventoryContext } from "./inventory.ts";
 import { HttpError } from "./errors.ts";
+import type { RemoveManagedIdentity } from "./identity-platform-admin.ts";
+import { closeCustomerAccount, type AccountAction } from "./operator-users.ts";
+import { mutationsPaused } from "./oversight.ts";
 import { renderInventoryMessage } from "./portal.ts";
 
-type Resource = "servers" | "brevo";
+type Resource = "servers" | "brevo" | "users";
 type Db = Parameters<InventoryContext["setActor"]>[0];
 type Actor = Parameters<InventoryContext["requireMfa"]>[0];
 
 export function registerOperatorInventory(
   app: FastifyInstance,
   ctx: InventoryContext,
+  closeAccountBilling: (db: Db, organizationId: string) => Promise<void>,
+  removeManagedIdentity?: RemoveManagedIdentity,
 ) {
   const authorize = (actor: Actor, resource: Resource) => {
     ctx.requireVerified(actor);
@@ -55,6 +60,9 @@ export function registerOperatorInventory(
     const key = ctx.demandIdempotency(request);
     return ctx.withActor(request, "operator", async (db, actor) => {
       authorize(actor, resource);
+      if (resource === "users") {
+        await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [JSON.stringify([route, actor.userId, key])]);
+      }
       const replay = await ctx.replay(db, actor.userId, route, key, {
         id,
         body,
@@ -73,6 +81,26 @@ export function registerOperatorInventory(
       return { status: 200, body: response };
     });
   }
+  async function changeUser(request: FastifyRequest, reply: FastifyReply, action: AccountAction) {
+    const body = inventoryRemoveSchema.parse(request.body);
+    const route = action === "delete" ? "DELETE /v1/admin/users/:id" : "POST /v1/admin/users/:id/disable";
+    const result = await mutation(request, "users", route, body, async (db, actor, id) => {
+      if (id.toLowerCase() === actor.userId) {
+        throw new HttpError(409, "USER_NOT_DELETABLE", "Operator accounts are protected.");
+      }
+      if (await mutationsPaused(db)) {
+        throw new HttpError(409, "RECOVERY_MODE", "Control-plane recovery has paused account closures.");
+      }
+      // The inventory writer has been authorized. Closing billing and allocation needs the control-plane role.
+      await ctx.setActor(db, "platform_administrator");
+      await closeCustomerAccount(db, id, body.expectedVersion, action, closeAccountBilling, removeManagedIdentity);
+      await ctx.audit(db, request, actor.userId, null, `user.${action}`, id, {});
+      return action === "delete" ? { userId: id, deleted: true } : { userId: id, disabled: true };
+    });
+    return reply.code(result.status).send({ ...result.body, requestId: request.id });
+  }
+  app.delete("/v1/admin/users/:id", (request, reply) => changeUser(request, reply, "delete"));
+  app.post("/v1/admin/users/:id/disable", (request, reply) => changeUser(request, reply, "disable"));
   app.patch("/v1/admin/servers/:id", async (request, reply) => {
     const body = serverInventoryPatchSchema.parse(request.body);
     const result = await mutation(
@@ -206,9 +234,11 @@ export function registerOperatorInventory(
           `UPDATE server_assignments a SET released_at=now(),
              inventory_label=coalesce(a.inventory_label,s.label),
              inventory_address=coalesce(a.inventory_address,s.public_ipv4)
-           FROM billing_subscriptions b, servers s
+           FROM organizations o LEFT JOIN users u ON u.id=o.owner_user_id
+             LEFT JOIN billing_subscriptions b ON b.organization_id=o.id, servers s
            WHERE a.server_id=$1 AND a.released_at IS NULL AND s.id=a.server_id
-             AND b.organization_id=a.organization_id AND b.cancel_requested_at IS NOT NULL
+             AND o.id=a.organization_id
+             AND (o.owner_user_id IS NULL OR u.blacklisted_at IS NOT NULL OR b.cancel_requested_at IS NOT NULL OR b.status='canceled')
            RETURNING a.id`,
           [id],
         );
@@ -415,9 +445,11 @@ export function registerOperatorInventory(
           `UPDATE relay_assignments a SET released_at=now(),
              inventory_label=coalesce(a.inventory_label,r.label),
              inventory_account=coalesce(a.inventory_account,r.provider_account_id)
-           FROM billing_subscriptions b, relay_connections r
+           FROM organizations o LEFT JOIN users u ON u.id=o.owner_user_id
+             LEFT JOIN billing_subscriptions b ON b.organization_id=o.id, relay_connections r
            WHERE a.relay_connection_id=$1 AND a.released_at IS NULL AND r.id=a.relay_connection_id
-             AND b.organization_id=a.organization_id AND b.cancel_requested_at IS NOT NULL
+             AND o.id=a.organization_id
+             AND (o.owner_user_id IS NULL OR u.blacklisted_at IS NOT NULL OR b.cancel_requested_at IS NOT NULL OR b.status='canceled')
            RETURNING a.id`,
           [id],
         );
@@ -560,6 +592,18 @@ export function registerOperatorInventory(
     Number(fields(request).expectedVersion);
   const id = (request: FastifyRequest) =>
     encodeURIComponent((request.params as { id: string }).id);
+  app.post("/operator/inventory/users/:id/delete", async (request, reply) =>
+    form(request, reply, "users", "DELETE", `/v1/admin/users/${id(request)}`, {
+      expectedVersion: version(request),
+      confirm: fields(request).confirm === "1",
+    }, "user-deleted"),
+  );
+  app.post("/operator/inventory/users/:id/disable", async (request, reply) =>
+    form(request, reply, "users", "POST", `/v1/admin/users/${id(request)}/disable`, {
+      expectedVersion: version(request),
+      confirm: fields(request).confirm === "1",
+    }, "user-blacklisted"),
+  );
   app.post("/operator/inventory/servers", async (request, reply) => {
     const input = fields(request);
     return form(

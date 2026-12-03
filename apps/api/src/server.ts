@@ -5,7 +5,8 @@ import Stripe from "stripe";
 import { registerBrowserAuth } from "./browser-auth.ts";
 import { createIdentityPlatformClient, validatePlatformClaims, type IdentityPlatformClient } from "./identity-platform-client.ts";
 import type { IdentityPlatformConfig } from "./identity-platform-config.ts";
-import { resolveIdentitySubject } from "./identity-accounts.ts";
+import { createManagedIdentityRemover, type RemoveManagedIdentity } from "./identity-platform-admin.ts";
+import { lockCustomerAccount, resolveIdentitySubject } from "./identity-accounts.ts";
 import type { InstalledTlsProbe } from "./installed-tls.ts";
 import { registerAdminCredentials } from "./admin-credentials.ts";
 import { registerDevelopmentLogin } from "./development-login.ts";
@@ -59,6 +60,7 @@ export type ApiDeps = {
   migrationFenceFile?: string;
   identityPlatform?:IdentityPlatformConfig;
   identityPlatformClient?:IdentityPlatformClient;
+  removeManagedIdentity?: RemoveManagedIdentity;
   lookupNameservers?: typeof defaultLookupNameservers;
   publishBrevoRecords?: typeof defaultPublishBrevoRecords;
   resolveInstallerCommit?: () => Promise<string>;
@@ -239,7 +241,12 @@ export async function buildServer(deps: ApiDeps, logDestination?: NodeJS.Writabl
       await client.query("BEGIN");
       const subject = `local:${email}`;
       await applySettings(client, { actor: "customer", subject, email, userId: "", organizationId: "", bootstrap: "" });
-      const existing = await client.query<{ id: string }>("SELECT id FROM users WHERE identity_subject = $1", [subject]);
+      await lockCustomerAccount(client, subject);
+      const existing = await client.query<{ id: string; status: string }>("SELECT id,status FROM users WHERE identity_subject = $1", [subject]);
+      if (existing.rows[0]?.status === "disabled") {
+        await client.query("ROLLBACK");
+        return again(403, "This account is disabled.");
+      }
       const userId = existing.rows[0]?.id ?? randomUUID();
       await applySettings(client, { actor: "customer", subject, email, userId, organizationId: "", bootstrap: "" });
       if (existing.rows[0]) {
@@ -249,7 +256,7 @@ export async function buildServer(deps: ApiDeps, logDestination?: NodeJS.Writabl
         );
         if (owned.rows[0]) {
           await client.query("COMMIT");
-          const token = await signDevIdentity(deps.devJwtPrivateKeyPem, deps.issuer, deps.audience, email);
+          const token = await signDevIdentity(deps.devJwtPrivateKeyPem, deps.issuer, deps.audience, email, userId);
           reply.header("set-cookie", sessionCookie(token));
           reply.code(303).header("location", "/portal");
           return reply.send("");
@@ -290,7 +297,7 @@ export async function buildServer(deps: ApiDeps, logDestination?: NodeJS.Writabl
       }
       await audit(client, request, userId, organizationId, "organization.create", organizationId, { name: organization });
       await client.query("COMMIT");
-      const token = await signDevIdentity(deps.devJwtPrivateKeyPem, deps.issuer, deps.audience, email);
+      const token = await signDevIdentity(deps.devJwtPrivateKeyPem, deps.issuer, deps.audience, email, userId);
       reply.header("set-cookie", sessionCookie(token));
       reply.code(303).header("location", "/portal");
       return reply.send("");
@@ -366,10 +373,17 @@ export async function buildServer(deps: ApiDeps, logDestination?: NodeJS.Writabl
         organizationId: "",
         bootstrap: "",
       });
-      const existing = await client.query<{ id: string; verified_email: string | null }>(
-        "SELECT id, verified_email FROM users WHERE identity_subject = $1",
+      if (mode === "customer" && request.method !== "GET") await lockCustomerAccount(client, payload.sub!);
+      const existing = await client.query<{ id: string; verified_email: string | null; status: string }>(
+        "SELECT id, verified_email, status FROM users WHERE identity_subject = $1",
         [payload.sub],
       );
+      if (existing.rows[0]?.status === "disabled") throw new HttpError(403, "ACCOUNT_DISABLED", "This account is disabled.");
+      const developmentSession = deps.devJwtPrivateKeyPem && !payload.bearportalIdentitySubject && payload.sub!.startsWith("local:");
+      if ((!existing.rows[0] && payload.bearportalIdentitySubject) ||
+          (developmentSession && (!existing.rows[0] || payload.bearportalUserId !== existing.rows[0].id))) {
+        throw new HttpError(401, "SIGN_IN_REQUIRED", "Sign in to BearPortal to continue.");
+      }
       const userId = existing.rows[0]?.id ?? randomUUID();
       await applySettings(client, {
         actor: "customer",
@@ -387,10 +401,12 @@ export async function buildServer(deps: ApiDeps, logDestination?: NodeJS.Writabl
           [userId, payload.sub, verified ? payload.email : null, verified],
         );
       } else if (verified && existing.rows[0].verified_email !== payload.email) {
-        await client.query(
-          `UPDATE users SET verified_email = $2, email_verified = true, updated_at = now(), version = version + 1 WHERE id = $1`,
+        const updated = await client.query(
+          `UPDATE users SET verified_email = $2, email_verified = true, updated_at = now(), version = version + 1
+           WHERE id = $1 AND status = 'active' RETURNING id`,
           [userId, payload.email],
         );
+        if (!updated.rows.length) throw new HttpError(401, "SIGN_IN_REQUIRED", "Sign in to BearPortal to continue.");
       }
       const roles = await client.query<{ role: OperatorRole }>(
         `SELECT role FROM operator_roles WHERE user_id = $1 AND revoked_at IS NULL`,
@@ -814,6 +830,8 @@ export async function buildServer(deps: ApiDeps, logDestination?: NodeJS.Writabl
       const route = "POST /v1/admin/operator-roles";
       const replayed = await replay(db, actor.userId, route, idempotencyKey, body, deps.secretKeyHex);
       if (replayed) return replayed;
+      const target = await db.query("SELECT 1 FROM users WHERE id=$1 AND status='active' FOR NO KEY UPDATE", [body.userId]);
+      if (!target.rows.length) throw new HttpError(404, "NOT_FOUND", "User not found.");
       const id = randomUUID();
       await db.query(
         `INSERT INTO operator_roles (id, user_id, role, granted_by, reason) VALUES ($1, $2, $3, $4, $5)`,
@@ -912,9 +930,11 @@ export async function buildServer(deps: ApiDeps, logDestination?: NodeJS.Writabl
       schedulerToken: deps.schedulerToken,
     }, db, input),
   };
-  const refreshBilling = registerBilling(app, inventoryContext, deps.billing, deps.stripe);
+  const { closeAccountBilling, refreshBilling } = registerBilling(app, inventoryContext, deps.billing, deps.stripe);
   registerInventoryRoutes(app, inventoryContext);
-  registerOperatorInventory(app, inventoryContext);
+  const removeManagedIdentity = deps.removeManagedIdentity ??
+    (deps.identityPlatform && createManagedIdentityRemover(deps.identityPlatform.projectId));
+  registerOperatorInventory(app, inventoryContext, closeAccountBilling, removeManagedIdentity);
   registerAdminCredentials(app, inventoryContext);
   registerBrowserAuth(app,inventoryContext,deps.identityPlatform,identityClient,deps.secretKeyHex);
 

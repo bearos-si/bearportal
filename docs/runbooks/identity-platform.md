@@ -65,6 +65,12 @@ For an older email-only development account, choose Google with the same authori
 
 Once bound, identity lookup uses issuer and UID, not a client-supplied user/organization ID or an unverified email. Concurrent sign-ins are serialized per UID to avoid duplicate registrations. Disabled application accounts cannot sign in or refresh.
 
+## Operator account removal
+
+**Disable/Blacklist** keeps the customer account and sign-in mapping so the same email or linked identity cannot re-register. **Delete user** removes both records and deletes the linked account from the BearPortal Identity Platform project. The user can sign up again with the same email or Google sign-in. Operational and audit history remains available for cleanup.
+
+Apply migration `018_operator_account_actions.sql` and give the BearPortal API's Application Default Credentials the `firebaseauth.users.delete` permission on its configured Identity Platform project. On Compute Engine, use an attached service account with the `cloud-platform` access scope. For a credential configuration file, set `GOOGLE_APPLICATION_CREDENTIALS` to its path in the API environment. [Google Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials), [Identity Platform account deletion](https://docs.cloud.google.com/identity-platform/docs/reference/rest/v1/projects.accounts/delete).
+
 ## Troubleshooting
 
 - **Sign-in is not configured:** set all four variables and restart the API. Partial configurations are rejected at startup.

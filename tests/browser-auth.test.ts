@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
-import { exportSPKI, generateKeyPair, SignJWT } from "jose";
+import { exportPKCS8, exportSPKI, generateKeyPair, SignJWT } from "jose";
 import { buildServer, bootstrapAdmin } from "../apps/api/src/server.ts";
 import {
   createIdentityVerifier,
@@ -58,6 +58,10 @@ test("Identity Platform Google and password signup verify email, preserve legacy
   let verified = false;
   let sends = 0;
   let googleCalls = 0;
+  let googleOwnerUid = "google-owner";
+  let passwordUserUid = "password-user";
+  let denyRemoval = false;
+  const removedIdentities = new Set<string>();
   const calls: string[] = [];
   const password = "user-password-canary-long";
   const refreshSecret = "managed-refresh-secret-canary";
@@ -86,6 +90,9 @@ test("Identity Platform Google and password signup verify email, preserve legacy
   });
   const client: IdentityPlatformClient = {
     verify: createIdentityVerifier(config, remote.publicKey),
+    confirmAccount: async (_token, subject) => {
+      if (removedIdentities.has(subject)) throw new HttpError(401, "SIGN_IN_REQUIRED", "Sign in again.");
+    },
     password: async (email, value, signup) => {
       calls.push(signup ? "signup" : "signin");
       if (signup && email === "provider-duplicate@example.org")
@@ -99,7 +106,7 @@ test("Identity Platform Google and password signup verify email, preserve legacy
           "Sign-in could not be completed.",
         );
       return issue(
-        "password-user",
+        passwordUserUid,
         email,
         verified,
         "password",
@@ -115,7 +122,7 @@ test("Identity Platform Google and password signup verify email, preserve legacy
       assert.ok([googleCredential, "operator-google"].includes(credential));
       return {
         ...(await issue(
-          credential === googleCredential ? "google-owner" : "google-operator",
+          credential === googleCredential ? googleOwnerUid : "google-operator",
           credential === googleCredential
             ? "owner@gmail.com"
             : "operator@gmail.com",
@@ -145,10 +152,16 @@ test("Identity Platform Google and password signup verify email, preserve legacy
       secretsDir,
       secretKeyHex: "ab".repeat(32),
       jwtPublicKeyPem: await exportSPKI(local.publicKey),
+      devJwtPrivateKeyPem: await exportPKCS8(local.privateKey),
       issuer: "https://test.legacy.local",
       audience: "legacy-test",
       identityPlatform: config,
       identityPlatformClient: client,
+      removeManagedIdentity: async (issuer, subject) => {
+        assert.equal(issuer, `https://securetoken.google.com/${config.projectId}`);
+        if (denyRemoval) throw new HttpError(503, "IDENTITY_ADMIN_FORBIDDEN", "Permission denied.");
+        removedIdentities.add(subject);
+      },
       onboardingIntervalMs: 0,
       lookupNameservers: async () => [],
     },
@@ -412,6 +425,51 @@ test("Identity Platform Google and password signup verify email, preserve legacy
       headers: { cookie: cookie() },
     });
     assert.equal(noRole.statusCode, 403);
+
+    const staffToken = await new SignJWT({
+      email: "admin@recovery.example.org", email_verified: true,
+      auth_time: Math.floor(Date.now() / 1000), amr: ["totp"],
+    }).setSubject("bootstrap-admin").setIssuer("https://test.legacy.local").setAudience("legacy-test")
+      .setIssuedAt().setExpirationTime("1h").setProtectedHeader({ alg: "RS256" }).sign(local.privateKey);
+    const closeAccount = (action: "disable" | "delete", expectedVersion: number) => app.inject({
+      method: "POST",
+      url: `/operator/inventory/users/${legacyUser}/${action}`,
+      headers: { authorization: `Bearer ${staffToken}` },
+      payload: { confirm: "1", expectedVersion, idempotencyKey: randomUUID() },
+    });
+    const oldBearer = jar.get("bp_session");
+    const blacklisted = await closeAccount("disable", 1);
+    assert.equal(blacklisted.statusCode, 303, blacklisted.body);
+    assert.equal(removedIdentities.size, 0);
+    assert.equal((await post("/auth/google", { credential: googleCredential })).json().error.code, "ACCOUNT_DISABLED");
+    assert.equal((await post("/auth/signup", { email: "owner@gmail.com", password, confirmPassword: password })).json().error.code, "ACCOUNT_EXISTS");
+
+    denyRemoval = true;
+    const permissionDenied = await closeAccount("delete", 2);
+    assert.equal(permissionDenied.statusCode, 503, permissionDenied.body);
+    assert.deepEqual(await query(`SELECT status FROM users WHERE id=${q(legacyUser)}`), [["disabled"]]);
+    assert.deepEqual(await query(`SELECT user_id FROM identity_accounts WHERE subject='google-owner'`), [[legacyUser]]);
+
+    denyRemoval = false;
+    const deleted = await closeAccount("delete", 2);
+    assert.equal(deleted.statusCode, 303, deleted.body);
+    assert.deepEqual([...removedIdentities], ["google-owner"]);
+    assert.deepEqual(await query(`SELECT id FROM users WHERE id=${q(legacyUser)};
+      SELECT user_id FROM identity_accounts WHERE subject='google-owner'`), []);
+    const revokedGoogleBearer = await app.inject({ url: "/v1/me", headers: { authorization: `Bearer ${oldBearer}` } });
+    assert.equal(revokedGoogleBearer.statusCode, 401);
+    assert.equal((await post("/auth/google", { credential: googleCredential })).statusCode, 401, "stale provider token cannot recreate the old account");
+
+    googleOwnerUid = "google-owner-returning";
+    const registeredAgain = await post("/auth/google", { credential: googleCredential });
+    assert.equal(registeredAgain.statusCode, 200, registeredAgain.body);
+    assert.equal(registeredAgain.json().state, "signed_in");
+    const [[replacementUser, replacementOrg]] = await query(`SELECT u.id,o.id FROM users u JOIN organizations o ON o.owner_user_id=u.id
+      WHERE u.verified_email='owner@gmail.com' AND o.status='active'`);
+    assert.notEqual(replacementUser, legacyUser);
+    assert.notEqual(replacementOrg, legacyOrg);
+    assert.deepEqual(await query(`SELECT owner_user_id IS NULL FROM organizations WHERE id=${q(legacyOrg)}`), [["t"]]);
+
     await query("UPDATE users SET status='disabled' WHERE id=" + q(account[0]));
     const disabled = await post("/auth/signin", {
       email: "new@example.org",
@@ -423,6 +481,21 @@ test("Identity Platform Google and password signup verify email, preserve legacy
       headers: { authorization: "Bearer " + passwordSession },
     });
     assert.equal(disabledBearer.statusCode, 401);
+    const [[passwordVersion]] = await query(`SELECT version FROM users WHERE id=${q(account[0])}`);
+    const deletedPasswordAccount = await app.inject({
+      method: "POST",
+      url: `/operator/inventory/users/${account[0]}/delete`,
+      headers: { authorization: `Bearer ${staffToken}` },
+      payload: { confirm: "1", expectedVersion: passwordVersion, idempotencyKey: randomUUID() },
+    });
+    assert.equal(deletedPasswordAccount.statusCode, 303, deletedPasswordAccount.body);
+    assert.ok(removedIdentities.has("password-user"));
+    passwordUserUid = "password-user-returning";
+    const passwordSignupAgain = await post("/auth/signup", {
+      email: "new@example.org", password, confirmPassword: password,
+    });
+    assert.equal(passwordSignupAgain.statusCode, 200, passwordSignupAgain.body);
+    assert.equal(passwordSignupAgain.json().state, "signed_in");
     const logout = await post("/auth/logout", {});
     assert.equal(logout.statusCode, 200);
     assert.match(String(logout.headers["set-cookie"]), /Max-Age=0/);

@@ -1021,6 +1021,25 @@ describe("M6 lifecycle API", { concurrency: false }, () => {
       assert.equal(await scalar(`SELECT email_verified::text FROM users WHERE verified_email = ${sqlText(email)}`), "true");
       assert.equal(await scalar(`SELECT count(*) FROM invitations WHERE bound_email = ${sqlText(email)}`), "0");
       assert.equal(await scalar("SELECT count(*) FROM deployments"), "0");
+      const userId = await scalar(`SELECT id FROM users WHERE verified_email = ${sqlText(email)}`);
+      const deleted = await api(base, `/v1/admin/users/${userId}`, {
+        method: "DELETE",
+        headers: auth(await adminToken(), key("delete-development-user")),
+        body: JSON.stringify({ expectedVersion: 1, confirm: true }),
+      });
+      expectStatus(deleted, 200);
+      const previousSession = { cookie: setCookie.split(";")[0] ?? "" };
+      assert.equal((await fetch(`${origin}/v1/me`, { headers: previousSession })).status, 401);
+      assert.equal(await scalar(`SELECT count(*) FROM users WHERE verified_email = ${sqlText(email)}`), "0");
+      const registeredAgain = await fetch(`${origin}/register`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ email, organization: "Register Co" }).toString(),
+        redirect: "manual",
+      });
+      assert.equal(registeredAgain.status, 303);
+      assert.notEqual(await scalar(`SELECT id FROM users WHERE verified_email = ${sqlText(email)}`), userId);
+      assert.equal((await fetch(`${origin}/v1/me`, { headers: previousSession })).status, 401);
     } finally {
       await local.close();
     }

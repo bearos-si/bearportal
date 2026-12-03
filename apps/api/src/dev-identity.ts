@@ -1,7 +1,7 @@
 import { importPKCS8, SignJWT } from "jose";
 
 /** Sign a development identity. Production startup never calls this. */
-export async function signDevIdentity(privateKeyPem: string, issuer: string, audience: string, email: string): Promise<string> {
+export async function signDevIdentity(privateKeyPem: string, issuer: string, audience: string, email: string, userId: string): Promise<string> {
   const key = await importPKCS8(privateKeyPem, "RS256");
   const authTime = Math.floor(Date.now() / 1000);
   return new SignJWT({
@@ -9,6 +9,7 @@ export async function signDevIdentity(privateKeyPem: string, issuer: string, aud
     email_verified: true,
     auth_time: authTime,
     amr: ["pwd"],
+    bearportalUserId: userId,
   })
     .setProtectedHeader({ alg: "RS256" })
     .setSubject(`local:${email}`)

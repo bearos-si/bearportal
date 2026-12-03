@@ -29,6 +29,7 @@ import { parseCommand } from "../../../packages/servers/src/commands.ts";
 import type { Queryable } from "../../../packages/servers/src/allocate.ts";
 import { HEARTBEAT_MAX_AGE_MS } from "../../../packages/servers/src/readiness.ts";
 import { HttpError } from "./errors.ts";
+import { userCanBeClosed } from "./operator-users.ts";
 import { recordBackupReport } from "./installation.ts";
 import {
   brevoPurposes,
@@ -1345,6 +1346,7 @@ async function customerView(db: Db, organizationId: string, billingRequired = fa
 }
 
 async function operatorView(db: Db, roles: OperatorRole[]): Promise<OperatorPortalView> {
+  const canManageUsers = roles.includes("platform_administrator") || roles.includes("infrastructure_operator");
   const counts = await db.query<{ state: string; count: number }>("SELECT state, count(*)::int AS count FROM servers GROUP BY state ORDER BY state");
   const servers = await db.query<{
     id: string;
@@ -1376,7 +1378,8 @@ async function operatorView(db: Db, roles: OperatorRole[]): Promise<OperatorPort
   }>(
     `SELECT s.id, s.version, o.name AS owner_name,
             EXISTS(SELECT 1 FROM recovery_bindings r WHERE r.replacement_server_id=s.id AND r.state='pending') AS recovery_reserved,
-            CASE WHEN s.state <> 'retired' AND b.cancel_requested_at IS NOT NULL THEN 'canceled_by_users' ELSE s.state END AS state,
+            CASE WHEN s.state <> 'retired' AND (b.cancel_requested_at IS NOT NULL OR b.status='canceled') THEN 'canceled_by_users'
+                 WHEN s.state <> 'retired' AND (u.blacklisted_at IS NOT NULL OR (o.id IS NOT NULL AND o.owner_user_id IS NULL)) THEN 'account_closed' ELSE s.state END AS state,
             s.label, host(s.public_ipv4) AS public_ipv4, a.organization_id AS owner_id,
             s.operator_contact, s.provider_reference, s.profile_code, s.last_heartbeat_at, s.validated_at,
             s.tenant_tainted_at IS NOT NULL AS tainted,
@@ -1395,6 +1398,7 @@ async function operatorView(db: Db, roles: OperatorRole[]): Promise<OperatorPort
      FROM servers s
      LEFT JOIN server_assignments a ON a.server_id = s.id AND a.released_at IS NULL
      LEFT JOIN organizations o ON o.id=a.organization_id
+     LEFT JOIN users u ON u.id=o.owner_user_id
      LEFT JOIN billing_subscriptions b ON b.organization_id=a.organization_id
      ORDER BY s.created_at`,
   );
@@ -1415,8 +1419,12 @@ async function operatorView(db: Db, roles: OperatorRole[]): Promise<OperatorPort
             r.label, r.provider_account_id, r.smtp_login, r.daily_limit,
             CASE WHEN r.archived_at IS NULL AND EXISTS (
               SELECT 1 FROM relay_assignments a JOIN billing_subscriptions b ON b.organization_id=a.organization_id
-              WHERE a.relay_connection_id=r.id AND a.released_at IS NULL AND b.cancel_requested_at IS NOT NULL
-            ) THEN 'canceled_by_users' ELSE r.state END AS state,
+              WHERE a.relay_connection_id=r.id AND a.released_at IS NULL AND (b.cancel_requested_at IS NOT NULL OR b.status='canceled')
+            ) THEN 'canceled_by_users' WHEN r.archived_at IS NULL AND EXISTS (
+              SELECT 1 FROM relay_assignments a JOIN organizations o ON o.id=a.organization_id
+              LEFT JOIN users u ON u.id=o.owner_user_id
+              WHERE a.relay_connection_id=r.id AND a.released_at IS NULL AND (o.owner_user_id IS NULL OR u.blacklisted_at IS NOT NULL)
+            ) THEN 'account_closed' ELSE r.state END AS state,
             EXISTS (SELECT 1 FROM relay_assignments a WHERE a.relay_connection_id = r.id AND a.released_at IS NULL) AS assigned
      FROM relay_connections r
      ORDER BY r.created_at`,
@@ -1460,12 +1468,15 @@ async function operatorView(db: Db, roles: OperatorRole[]): Promise<OperatorPort
   );
   const users = await db.query<{
     id:string; email:string|null; email_verified:boolean; status:string; created_at:Date;
+    version:number; can_close:boolean; blacklisted:boolean;
     organization_id:string|null; organization_name:string|null; organization_status:string|null;
     domains:string|null; server_id:string|null; server_label:string|null; public_ipv4:string|null;
     relay_id:string|null; relay_label:string|null; relay_account:string|null;
     lifecycle_state:string|null; onboarding_state:string|null; subscription_canceled:boolean;
     server_history:string|null; relay_history:string|null;
-  }>(`SELECT u.id,u.verified_email AS email,u.email_verified,u.status,u.created_at,
+  }>(`SELECT u.id,u.verified_email AS email,u.email_verified,u.status,u.created_at,u.version,
+      ${canManageUsers ? `(${userCanBeClosed})` : "false"} AS can_close,
+      u.blacklisted_at IS NOT NULL AS blacklisted,
       o.id AS organization_id,o.name AS organization_name,o.status AS organization_status,
       (b.cancel_requested_at IS NOT NULL OR coalesce(b.status = 'canceled',false)) AS subscription_canceled,
       (SELECT string_agg(d.normalized_name, ', ' ORDER BY d.normalized_name) FROM domains d WHERE d.organization_id=o.id AND d.state <> 'retired') AS domains,
@@ -1492,8 +1503,8 @@ async function operatorView(db: Db, roles: OperatorRole[]): Promise<OperatorPort
     `${Number(row.amount_minor)} ${row.currency} ${row.source} ${row.billing_system}`,
   ]));
   const billingCleanup = await db.query<{ organization_id: string; email: string; server_id: string | null; public_ipv4: string | null; relay_id: string | null }>(
-    `SELECT b.organization_id,u.verified_email AS email,a.server_id,host(s.public_ipv4) AS public_ipv4,r.relay_connection_id AS relay_id
-     FROM billing_subscriptions b JOIN organizations o ON o.id=b.organization_id JOIN users u ON u.id=o.owner_user_id
+    `SELECT b.organization_id,coalesce(u.verified_email,'Deleted customer') AS email,a.server_id,host(s.public_ipv4) AS public_ipv4,r.relay_connection_id AS relay_id
+     FROM billing_subscriptions b JOIN organizations o ON o.id=b.organization_id LEFT JOIN users u ON u.id=o.owner_user_id
      LEFT JOIN server_assignments a ON a.organization_id=o.id AND a.released_at IS NULL LEFT JOIN servers s ON s.id=a.server_id
      LEFT JOIN relay_assignments r ON r.organization_id=o.id AND r.released_at IS NULL WHERE b.cleanup_required
      AND EXISTS(SELECT 1 FROM required_actions x WHERE x.organization_id=o.id AND x.code='billing.manual_release' AND x.state='open') ORDER BY b.updated_at`);
@@ -1502,7 +1513,7 @@ async function operatorView(db: Db, roles: OperatorRole[]): Promise<OperatorPort
     canManageServers:roles.includes("platform_administrator")||roles.includes("infrastructure_operator"),
     canManageBrevo:roles.includes("platform_administrator"),
     canViewBrevo:roles.includes("platform_administrator")||roles.includes("infrastructure_operator"),
-    users:users.rows.map(row=>({id:row.id,email:row.email,emailVerified:row.email_verified,status:row.status,createdAt:isoTime(row.created_at),organizationId:row.organization_id,organizationName:row.organization_name,organizationStatus:row.organization_status,domains:row.domains,serverId:row.server_id,serverLabel:row.server_label,publicIpv4:row.public_ipv4,relayId:row.relay_id,relayLabel:row.relay_label,relayAccount:row.relay_account,serverHistory:row.server_history,relayHistory:row.relay_history,lifecycleState:row.lifecycle_state,onboardingState:row.onboarding_state,subscriptionCanceled:row.subscription_canceled})),
+    users:users.rows.map(row=>({id:row.id,version:row.version,canDelete:row.can_close,blacklisted:row.blacklisted,email:row.email,emailVerified:row.email_verified,status:row.status,createdAt:isoTime(row.created_at),organizationId:row.organization_id,organizationName:row.organization_name,organizationStatus:row.organization_status,domains:row.domains,serverId:row.server_id,serverLabel:row.server_label,publicIpv4:row.public_ipv4,relayId:row.relay_id,relayLabel:row.relay_label,relayAccount:row.relay_account,serverHistory:row.server_history,relayHistory:row.relay_history,lifecycleState:row.lifecycle_state,onboardingState:row.onboarding_state,subscriptionCanceled:row.subscription_canceled})),
     counts: counts.rows.map((row) => ({ state: row.state, count: Number(row.count) })),
     servers: servers.rows.map((server) => ({
       id: server.id,
